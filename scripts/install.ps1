@@ -12,6 +12,17 @@
   if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Die '请以管理员身份打开 PowerShell 后再运行本脚本'
   }
+  if ((Get-Service -Name 'MongoDB*' -ErrorAction SilentlyContinue) -or
+      (Get-Command mongod.exe -ErrorAction SilentlyContinue) -or
+      (Test-Path "$env:ProgramFiles\MongoDB\Server") -or (Test-Path 'C:\data\db')) {
+    Die '检测到 MongoDB 服务或目录，已停止。请先检查原来的安装。'
+  }
+  if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 27017) {
+    Die '端口 27017 已被占用，请确认是否装过 MongoDB。'
+  }
+  $ProgressPreference = 'SilentlyContinue'
+  $tempDir = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $tempDir | Out-Null
 
   function Get-File($urls, $out) {
     if ((Test-Path $out) -and ((Get-Item $out).Length -gt 1MB)) { return }
@@ -25,7 +36,7 @@
     Die "下载失败: $out"
   }
 
-  # 1. 确定 MongoDB 版本
+  # 确定 MongoDB 版本
   $version = $env:MONGO_VERSION
   if (-not $version) {
     try {
@@ -37,8 +48,8 @@
   }
   Info "MongoDB 版本: $version"
 
-  # 2. 下载并静默安装 MongoDB（安装为 Windows 服务，不安装 Compass）
-  $msi = Join-Path $env:TEMP "mongodb-windows-x86_64-$version-signed.msi"
+  # 下载并静默安装 MongoDB（安装为 Windows 服务，不安装 Compass）
+  $msi = Join-Path $tempDir "mongodb-windows-x86_64-$version-signed.msi"
   if ($env:MONGO_DOWNLOAD_URL) { $urls = @($env:MONGO_DOWNLOAD_URL) } else {
     $urls = @(
       "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-$version-signed.msi",
@@ -46,18 +57,13 @@
     )
   }
   Get-File $urls $msi
-  Info '静默安装 MongoDB（需要几分钟）'
-  $log = Join-Path $env:TEMP 'mongodb-install.log'
-  $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"'), 'ADDLOCAL=ServerService', 'SHOULD_INSTALL_COMPASS=0') -Wait -PassThru
-  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { Die "MongoDB 安装失败，退出码 $($p.ExitCode)，日志: $log" }
-
-  # 3. 下载并静默安装 mongosh
+  # 下载并静默安装 mongosh
   $shellVer = $null
   try {
     $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/mongodb-js/mongosh/releases/latest' -UseBasicParsing
     $shellVer = $rel.tag_name -replace '^v', ''
   } catch { $shellVer = '2.14.4' }
-  $shellMsi = Join-Path $env:TEMP "mongosh-$shellVer-x64.msi"
+  $shellMsi = Join-Path $tempDir "mongosh-$shellVer-x64.msi"
   if ($env:MONGOSH_DOWNLOAD_URL) { $surls = @($env:MONGOSH_DOWNLOAD_URL) } else {
     $surls = @(
       "https://github.com/mongodb-js/mongosh/releases/download/v$shellVer/mongosh-$shellVer-x64.msi",
@@ -65,44 +71,42 @@
     )
   }
   Get-File $surls $shellMsi
+  Info '静默安装 MongoDB（需要几分钟）'
+  $log = Join-Path $tempDir 'mongodb-install.log'
+  $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"'), 'ADDLOCAL=ServerService', 'SHOULD_INSTALL_COMPASS=0') -Wait -PassThru
+  if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { Die "MongoDB 安装失败，退出码 $($p.ExitCode)，日志: $log" }
+
   Info '静默安装 mongosh'
   $p2 = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $shellMsi + '"'), '/qn', '/norestart') -Wait -PassThru
   if ($p2.ExitCode -ne 0 -and $p2.ExitCode -ne 3010) { Die "mongosh 安装失败，退出码 $($p2.ExitCode)" }
 
-  # 4. 确保服务启动并设为自动
+  # 确保服务启动并设为自动
   $svc = Get-Service -Name 'MongoDB' -ErrorAction SilentlyContinue
   if (-not $svc) { Die '未找到 MongoDB 服务，请查看安装日志' }
   Set-Service -Name 'MongoDB' -StartupType Automatic
   if ($svc.Status -ne 'Running') { Start-Service -Name 'MongoDB' }
 
-  # 5. 加入 PATH（mongosh 默认安装目录）
-  $mongoshDir = Join-Path $env:ProgramFiles 'mongosh'
-  $mongoshExe = Get-ChildItem -Path $mongoshDir -Filter 'mongosh.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($mongoshExe) {
-    $dir = $mongoshExe.DirectoryName
-    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    if (($machinePath -split ';') -notcontains $dir) {
-      [Environment]::SetEnvironmentVariable('Path', ($machinePath.TrimEnd(';') + ';' + $dir), 'Machine')
-    }
-    $env:Path = $env:Path + ';' + $dir
+  $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + $env:Path
+  $shell = (Get-Command mongosh.exe -ErrorAction SilentlyContinue).Source
+  foreach ($base in @("$env:ProgramFiles\mongosh", "$env:LOCALAPPDATA\Programs\mongosh", "$env:LOCALAPPDATA\Programs\mongodb-mongosh", "$env:ProgramFiles\MongoDB\mongosh")) {
+    if ($shell) { break }
+    $shell = (Get-ChildItem $base -Filter mongosh.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
   }
-
+  if (-not $shell) { Die '未找到 mongosh。请重新打开终端，按手动安装最后一步验证。' }
   $ok = $false
-  if ($mongoshExe) {
-    for ($i = 0; $i -lt 30; $i++) {
-      $pong = & $mongoshExe.FullName --quiet --eval 'db.runCommand({ ping: 1 }).ok' 2>$null
-      if ("$pong".Trim() -eq '1') { $ok = $true; break }
-      Start-Sleep -Seconds 2
+  for ($i = 0; $i -lt 30; $i++) {
+    $ErrorActionPreference = 'Continue'
+    $pong = & $shell --quiet --eval 'db.runCommand({ping:1}).ok' 2>$null
+    $ErrorActionPreference = 'Stop'
+    if ($LASTEXITCODE -eq 0 -and "$pong".Trim() -eq '1') {
+      Write-Host 'MongoDB 安装成功！已收到 { ok: 1 }。'
+      $ok = $true
+      break
     }
+    Start-Sleep -Seconds 2
   }
-  if (-not $ok) { Info '服务已安装，但暂未连通，请稍后运行 mongosh 检查' }
-
-  Write-Host ''
-  Write-Host '==================== MongoDB 安装完成 ===================='
-  Write-Host "  版本     : $version"
-  Write-Host '  地址     : mongodb://127.0.0.1:27017'
-  Write-Host '  服务     : MongoDB（开机自动启动）'
-  Write-Host ''
-  Write-Host '  进入     : mongosh   （请新开一个终端）'
-  Write-Host '=========================================================='
+  if (-not $ok) { Die '未能连接 MongoDB，请运行 Get-Service MongoDB 检查服务' }
+  if ((Split-Path -Parent $tempDir) -eq $env:TEMP.TrimEnd('\') -and (Split-Path -Leaf $tempDir) -match '^[a-f0-9]{32}$') {
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
