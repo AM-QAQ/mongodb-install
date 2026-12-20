@@ -1,5 +1,5 @@
 # MongoDB 原生一键安装（Windows）
-# 远程执行（以管理员身份打开 PowerShell）: irm https://raw.githubusercontent.com/<owner>/mongodb-install/main/scripts/install.ps1 | iex
+# 远程执行（以管理员身份打开 PowerShell）: irm https://raw.githubusercontent.com/AM-QAQ/mongodb-install/main/scripts/install.ps1 | iex
 # 可选环境变量: $env:MONGO_VERSION（默认自动获取 9.0 最新版）  $env:MONGO_DOWNLOAD_URL  $env:MONGOSH_DOWNLOAD_URL
 & {
   $ErrorActionPreference = 'Stop'

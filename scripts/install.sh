@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # MongoDB 原生一键安装（Linux / macOS）
-# Linux : curl -fsSL https://raw.githubusercontent.com/<owner>/mongodb-install/main/scripts/install.sh | sudo bash
-# macOS : curl -fsSL https://raw.githubusercontent.com/<owner>/mongodb-install/main/scripts/install.sh | bash
+# Linux : curl -fsSL https://raw.githubusercontent.com/AM-QAQ/mongodb-install/main/scripts/install.sh | sudo bash
+# macOS : curl -fsSL https://raw.githubusercontent.com/AM-QAQ/mongodb-install/main/scripts/install.sh | bash
 # 可选环境变量: MONGO_SERIES（默认 9.0）  USE_MIRROR=0 关闭国内镜像加速（默认开启：Linux 使用清华 TUNA 镜像，macOS Homebrew 使用 TUNA 镜像）
 main() {
   set -euo pipefail
