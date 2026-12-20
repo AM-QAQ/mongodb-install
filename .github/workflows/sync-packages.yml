@@ -1,0 +1,149 @@
+name: 同步 MongoDB 官方安装包
+
+on:
+  schedule:
+    # 每周一 02:00 UTC = 北京时间 10:00
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '即使该版本的 Release 已存在，也重新下载并覆盖上传'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-mongodb-packages
+  cancel-in-progress: false
+
+env:
+  SERIES: '9.0'
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FORCE: ${{ inputs.force || false }}
+    steps:
+      - name: 检查官方下载地址是否可用
+        run: |
+          set -euo pipefail
+          check() {
+            local url="$1" code
+            code="$(curl -sIL -o /dev/null -w '%{http_code}' --retry 3 --max-time 60 "$url")"
+            if [ "$code" != "200" ]; then
+              echo "::error::官方地址不可用 ($code): $url"
+              exit 1
+            fi
+            echo "OK  $code  $url"
+          }
+          check 'https://www.mongodb.com/try/download/community'
+          check 'https://github.com/mongodb-js/mongosh/releases/latest'
+
+      - name: 识别最新版本号
+        id: ver
+        run: |
+          set -euo pipefail
+          # MongoDB：从官方下载页中找出 9.0 系列最新的 Windows MSI 版本
+          version="$(curl -fsSL --retry 3 https://www.mongodb.com/try/download/community \
+            | grep -oE "mongodb-windows-x86_64-${SERIES}\.[0-9]+-signed\.msi" \
+            | sed -E 's/mongodb-windows-x86_64-(.*)-signed\.msi/\1/' \
+            | sort -Vu | tail -n1)"
+          if [ -z "$version" ]; then
+            echo "::error::未能在官方下载页中找到 MongoDB ${SERIES} 的 Windows 安装包"
+            exit 1
+          fi
+          # mongosh：GitHub 最新 Release
+          mongosh="$(curl -fsSL --retry 3 https://api.github.com/repos/mongodb-js/mongosh/releases/latest \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")"
+          if [ -z "$mongosh" ]; then
+            echo "::error::未能识别 mongosh 最新版本"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "mongosh=$mongosh" >> "$GITHUB_OUTPUT"
+          echo "tag=mongodb-${version}-mongosh-${mongosh}" >> "$GITHUB_OUTPUT"
+          echo "MongoDB $version  mongosh $mongosh"
+
+      - name: 若该版本已同步则跳过
+        id: gate
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$FORCE" = "true" ]; then
+              echo "Release $TAG 已存在，force=true，将覆盖已有文件"
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "Release $TAG 已存在，本次跳过"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载官方安装包
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          MONGOSH: ${{ steps.ver.outputs.mongosh }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          dl() { curl -fL --retry 3 --retry-delay 5 -o "dist/$2" "$1"; }
+          dl "https://fastdl.mongodb.org/windows/mongodb-windows-x86_64-${VERSION}-signed.msi" "mongodb-windows-x86_64.msi"
+          dl "https://fastdl.mongodb.org/osx/mongodb-macos-arm64-${VERSION}.tgz"              "mongodb-macos-apple-silicon.tgz"
+          dl "https://fastdl.mongodb.org/osx/mongodb-macos-x86_64-${VERSION}.tgz"             "mongodb-macos-intel.tgz"
+          dl "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2404-${VERSION}.tgz"   "mongodb-linux-x86_64-ubuntu2404.tgz"
+          dl "https://fastdl.mongodb.org/linux/mongodb-linux-aarch64-ubuntu2404-${VERSION}.tgz"  "mongodb-linux-aarch64-ubuntu2404.tgz"
+          dl "https://github.com/mongodb-js/mongosh/releases/download/v${MONGOSH}/mongosh-${MONGOSH}-x64.msi" "mongosh-windows-x64.msi"
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: 发布到 GitHub Releases
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          MONGOSH: ${{ steps.ver.outputs.mongosh }}
+          EXISTS: ${{ steps.gate.outputs.exists }}
+        run: |
+          set -euo pipefail
+          notes="release-notes.md"
+          {
+            echo "## MongoDB 官方安装包镜像"
+            echo
+            echo "- MongoDB Community Server：**${VERSION}**"
+            echo "- MongoDB Shell (mongosh)：**${MONGOSH}**"
+            echo "- 同步时间：$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')（北京时间）"
+            echo
+            echo "| 系统 | 安装包 | 文件 |"
+            echo "| --- | --- | --- |"
+            echo "| Windows | MSI 安装程序 x86_64 | mongodb-windows-x86_64.msi |"
+            echo "| Windows | mongosh x64 | mongosh-windows-x64.msi |"
+            echo "| macOS | Apple Silicon（M 系列） | mongodb-macos-apple-silicon.tgz |"
+            echo "| macOS | Intel | mongodb-macos-intel.tgz |"
+            echo "| Linux | Ubuntu 24.04 x86_64 | mongodb-linux-x86_64-ubuntu2404.tgz |"
+            echo "| Linux | Ubuntu 24.04 ARM64 | mongodb-linux-aarch64-ubuntu2404.tgz |"
+            echo
+            echo "所有文件均由 GitHub Actions 从 MongoDB 官方地址自动下载，SHA-256 校验值见 **SHA256SUMS.txt**。"
+            echo "安装步骤请阅读仓库 README。"
+          } > "$notes"
+
+          if [ "$EXISTS" = "true" ]; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes" --latest
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "MongoDB $VERSION / mongosh $MONGOSH" \
+              --notes-file "$notes" --latest
+          fi
